@@ -1,6 +1,7 @@
 import os
 import httpx
 from dotenv import load_dotenv
+from datetime import datetime, timezone
 import uuid
 
 load_dotenv()
@@ -122,6 +123,46 @@ async def start_calendar_watch_with_webhook(access_token: str, webhook_url: str,
         response.raise_for_status()
         return response.json()
     
+
+async def get_calendar_changes(access_token: str, sync_token: str | None, page_token: str | None = None) -> dict:
+    """
+    List calendar events changes using syncToken when available.
+    If sync_token is None, we request a baseline nextSyncToken without returning history
+    by using a `timeMin` of now. This allows us to skip historical events on first sync.
+    """
+    headers = {"Authorization": f"Bearer {access_token}"}
+    params: dict = {
+        "singleEvents": "true",
+        "showDeleted": "true",
+        "maxResults": 2500,
+    }
+    if page_token:
+        params["pageToken"] = page_token
+    if sync_token:
+        params["syncToken"] = sync_token
+    else:
+        # Baseline: request a nextSyncToken starting from "now" so we don't fetch history
+        params["timeMin"] = datetime.now(timezone.utc).isoformat()
+
+    url = f"{CALENDAR_API_BASE_URL}/calendars/primary/events"
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.get(url, headers=headers, params=params)
+            response.raise_for_status()
+            return response.json()
+        except httpx.HTTPStatusError as e:
+            # If syncToken is invalid/expired (410 Gone), reset baseline
+            if e.response.status_code == 410:
+                reset_params = {
+                    "singleEvents": "true",
+                    "showDeleted": "true",
+                    "maxResults": 1,
+                    "timeMin": datetime.now(timezone.utc).isoformat(),
+                }
+                reset_resp = await client.get(url, headers=headers, params=reset_params)
+                reset_resp.raise_for_status()
+                return reset_resp.json()
+            raise
 
 async def get_drive_file_content(access_token: str, file_id: str) -> str:
     """

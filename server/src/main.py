@@ -22,7 +22,15 @@ from .google_api import start_gmail_watch
 
 import base64
 import json
-from .google_api import get_new_access_token, get_gmail_history, get_gmail_message_details
+from .google_api import (
+    get_new_access_token,
+    get_gmail_history,
+    get_gmail_message_details,
+    start_calendar_watch_with_webhook,
+    get_calendar_changes,
+)
+import traceback
+from cryptography.fernet import InvalidToken
 import base64
 
 from .services.google.vertex import get_gemini_text_service
@@ -32,7 +40,7 @@ load_dotenv()
 
 client_url = os.getenv("CLIENT_URL")
 mongodb_uri = os.getenv("MONGODB_URI")
- 
+calendar_webhook_url = os.getenv("CALENDAR_WEBHOOK_URL")
 
 # --------------------
 # Roles configuration
@@ -218,15 +226,15 @@ async def login_with_google(request: Request, db: AsyncIOMotorDatabase = Depends
     oauth_params = {
         'access_type': 'offline',
         'include_granted_scopes': 'true',
-        # Do not set 'prompt' by default to avoid re-consent screens
+        'prompt': 'consent',
     }
 
-    # If we know the user and they don't have a stored refresh token yet, force consent once
+    # If we know the user and they don't have a stored refresh token yet, or we marked reauth_required, keep consent prompt
     session_user = request.session.get('user')
     if session_user and session_user.get('email'):
         try:
             user = await db.users.find_one({'email': session_user['email']})
-            if not user or not user.get('encrypted_refresh_token'):
+            if (not user) or (not user.get('encrypted_refresh_token')) or (user.get('reauth_required') is True):
                 oauth_params['prompt'] = 'consent'
         except Exception:
             # If DB check fails, fall back to no prompt
@@ -268,7 +276,7 @@ async def auth_callback(request: Request, db: AsyncIOMotorDatabase = Depends(get
             user_updates['encrypted_refresh_token'] = encrypt_token(token.get('refresh_token'))
         await db.users.update_one(
             {'email': user_info.get('email')},
-            {'$set': user_updates, '$setOnInsert': {'role': insert_role}},
+            {'$set': user_updates, '$setOnInsert': {'role': insert_role}, '$unset': {'reauth_required': ""}},
             upsert=True
         )
         print(f"User {user_info.get('email')} saved/updated in MongoDB")
@@ -297,7 +305,23 @@ async def auth_callback(request: Request, db: AsyncIOMotorDatabase = Depends(get
         except Exception as e:
             print(f"Error initializing Gmail watch for user: {user_info.get('email')}: {e}")
 
-        # Calendar integration removed
+        # Calendar watch (webhook-based). Only start if webhook URL is configured.
+        try:
+            if calendar_webhook_url:
+                cal = await start_calendar_watch_with_webhook(token.get('access_token'), calendar_webhook_url, channel_token=user_info.get('email'))
+                # Store channel identifiers to stop/renew later
+                await db.users.update_one(
+                    {'email': user_info.get('email')},
+                    {'$set': {
+                        'calendar_channel_id': cal.get('id'),
+                        'calendar_resource_id': cal.get('resourceId'),
+                    }}
+                )
+                print(f"Calendar watch initialized for user: {user_info.get('email')} channel={cal.get('id')} resource={cal.get('resourceId')}")
+            else:
+                print("Calendar webhook URL not set; skipping calendar watch.")
+        except Exception as e:
+            print(f"Error initializing Calendar watch for user {user_info.get('email')}: {e}")
 
         return RedirectResponse(url=f'{client_url}/dashboard')
 
@@ -327,8 +351,35 @@ async def gmail_webhook(payload: PubSubMessage, db: AsyncIOMotorDatabase = Depen
 
         last_history_id = user.get('historyId')
 
+        # If first time (no baseline), store historyId and return success to start tracking
+        if not last_history_id:
+            await db.users.update_one(
+                {'email': user_email},
+                {'$set': {'historyId': new_history_id}}
+            )
+            print(f"Initialized historyId for {user_email}: {new_history_id}")
+            return {"status": "initialized"}, 200
+
         # 3. Decrypt the refresh token and get a new access token
-        refresh_token = decrypt_token(user['encrypted_refresh_token'])
+        encrypted_refresh = user.get('encrypted_refresh_token')
+        if not encrypted_refresh:
+            await db.users.update_one(
+                {'email': user_email},
+                {'$set': {'historyId': new_history_id}}
+            )
+            print(f"No refresh token for {user_email}. Updated historyId and skipping. User should re-login with consent.")
+            return {"status": "no-refresh-token"}, 200
+
+        try:
+            refresh_token = decrypt_token(encrypted_refresh)
+        except InvalidToken:
+            # ENCRYPTION_KEY changed or token corrupted. Clear token and mark reauth_required so next login forces consent.
+            await db.users.update_one(
+                {'email': user_email},
+                {'$set': {'historyId': new_history_id, 'reauth_required': True}, '$unset': {'encrypted_refresh_token': ""}}
+            )
+            print(f"Invalid refresh token encryption for {user_email}. Cleared token and marked reauth_required. Prompt user to re-login with consent.")
+            return {"status": "invalid-refresh-token"}, 200
         access_token = await get_new_access_token(refresh_token)
 
         # 4. Fetch the changes from Gmail since the last update
@@ -399,13 +450,73 @@ async def gmail_webhook(payload: PubSubMessage, db: AsyncIOMotorDatabase = Depen
 
     except Exception as e:
         print(f"Error processing webhook for {user_email}: {e}")
+        traceback.print_exc()
         # It's often better to return 200 even on some errors to prevent Pub/Sub retrying forever
         return {"status": "error processing"}, 200
     
 
- 
+@app.post('/calendar/webhook')
+async def calendar_webhook(request: Request, db: AsyncIOMotorDatabase = Depends(get_db)):
+    """
+    Google Calendar webhook push handler.
+    We use X-Goog-Channel-Token to identify the user email (set during watch start).
+    On first sync per user (no nextSyncToken stored), we store the baseline token and skip history.
+    """
+    try:
+        # Identify user from token header if present
+        user_email = request.headers.get('X-Goog-Channel-Token')
+        if not user_email:
+            # Fallback: accept but cannot process without mapping
+            print('Calendar webhook missing X-Goog-Channel-Token; ignoring')
+            return {"status": "ignored"}, 200
 
+        user = await db.users.find_one({'email': user_email})
+        if not user:
+            print(f"Calendar webhook for unknown user: {user_email}")
+            return {"status": "unknown-user"}, 200
 
+        encrypted_refresh = user.get('encrypted_refresh_token')
+        if not encrypted_refresh:
+            print(f"Calendar webhook: no refresh token for {user_email}; skipping")
+            return {"status": "no-refresh-token"}, 200
+
+        try:
+            refresh_token = decrypt_token(encrypted_refresh)
+        except InvalidToken:
+            await db.users.update_one({'email': user_email}, {'$set': {'reauth_required': True}, '$unset': {'encrypted_refresh_token': ""}})
+            print(f"Calendar webhook: invalid refresh token for {user_email}; marked reauth_required")
+            return {"status": "invalid-refresh-token"}, 200
+
+        access_token = await get_new_access_token(refresh_token)
+        next_sync = user.get('calendar_next_sync_token')
+
+        # Fetch changes (or baseline token when next_sync is None)
+        changes = await get_calendar_changes(access_token, next_sync)
+
+        # If this was the baseline call (no sync token yet), just store nextSyncToken and return
+        if not next_sync and changes.get('nextSyncToken'):
+            await db.users.update_one({'email': user_email}, {'$set': {'calendar_next_sync_token': changes['nextSyncToken']}})
+            print(f"Calendar baseline set for {user_email}")
+            return {"status": "initialized"}, 200
+
+        # Process events if present
+        for item in changes.get('items', []) or []:
+            status = item.get('status')
+            summary = item.get('summary')
+            start = (item.get('start') or {}).get('dateTime') or (item.get('start') or {}).get('date')
+            end = (item.get('end') or {}).get('dateTime') or (item.get('end') or {}).get('date')
+            print(f"Calendar change for {user_email}: {status} '{summary}' {start} -> {end}")
+
+        # Update nextSyncToken for subsequent notifications
+        if changes.get('nextSyncToken'):
+            await db.users.update_one({'email': user_email}, {'$set': {'calendar_next_sync_token': changes['nextSyncToken']}})
+
+        return {"status": "success"}, 200
+
+    except Exception as e:
+        print(f"Calendar webhook error: {e}")
+        traceback.print_exc()
+        return {"status": "error processing"}, 200
 
 @app.get('/logout')
 async def logout(request: Request):
