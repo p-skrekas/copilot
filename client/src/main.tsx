@@ -13,6 +13,7 @@ import RequireAdmin from '@/pages/admin/RequireAdmin'
 
 const AdminUsersPage = lazy(() => import('@/pages/admin/AdminUsersPage'))
 const AdminProjectsPage = lazy(() => import('@/pages/admin/AdminProjectsPage'))
+const AdminSettingsPage = lazy(() => import('@/pages/admin/AdminSettingsPage'))
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
@@ -27,6 +28,7 @@ createRoot(document.getElementById('root')!).render(
             <Route path="settings" element={<div>Settings</div>} />
             <Route path="admin/projects" element={<RequireAdmin><AdminProjectsPage /></RequireAdmin>} />
               <Route path="admin/users" element={<RequireAdmin><AdminUsersPage /></RequireAdmin>} />
+             <Route path="admin/settings" element={<RequireAdmin><AdminSettingsPage /></RequireAdmin>} />
             </Route>
           </Routes>
         </BrowserRouter>

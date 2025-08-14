@@ -75,30 +75,34 @@ async def lifespan(app: FastAPI):
 
     # Start Notion polling worker if URL is configured
     notion_db_url = os.getenv("NOTION_CLIENTS_DB_URL")
+    # Default interval in seconds (1 hour). DB-admin setting overrides this per cycle.
+    notion_poll_interval_seconds = 3600
     polling_task: asyncio.Task | None = None
 
     async def notion_polling_worker() -> None:
         """
-        Hourly polling of Notion database to fetch and store normalized clients.
+        Poll Notion database to fetch and store normalized clients at a configurable interval.
         Controlled by the presence of NOTION_CLIENTS_DB_URL env variable.
         """
         if not notion_db_url:
             print("Notion polling disabled: NOTION_CLIENTS_DB_URL not set.")
             return
-        print("Starting Notion polling worker (interval: 1 hour)...")
+        print(f"Starting Notion polling worker (interval: {notion_poll_interval_seconds} seconds)...")
         while True:
             try:
                 from .services.notion.notion import get_clients  # local import to avoid cycles
                 items = await get_clients(notion_db_url)
                 db = db_repo.db
                 if db is not None:
+                    inserted_count = 0
                     for item in items:
-                        await db.reborrn_projects.update_one(
-                            {"id": item.get("id")},
-                            {"$set": item},
-                            upsert=True,
-                        )
-                    print(f"Notion polling: upserted {len(items)} clients.")
+                        # Only insert new projects; skip if already present
+                        existing = await db.reborrn_projects.find_one({"id": item.get("id")}, {"_id": 1})
+                        if existing:
+                            continue
+                        await db.reborrn_projects.insert_one(item)
+                        inserted_count += 1
+                    print(f"Notion polling: inserted {inserted_count} new clients, skipped {len(items) - inserted_count} existing.")
                 else:
                     print("Notion polling: db not initialized.")
             except asyncio.CancelledError:
@@ -106,8 +110,20 @@ async def lifespan(app: FastAPI):
                 break
             except Exception as e:
                 print(f"Notion polling error: {e}")
-            # Sleep for 1 hour
-            await asyncio.sleep(60 * 60)
+            # Load current interval from admin settings if available; fallback to env-based default
+            try:
+                db = db_repo.db
+                if db is not None:
+                    doc = await db.admin_settings.find_one({"_id": "global"})
+                    if doc and isinstance(doc.get("notion_poll_interval_seconds"), int) and doc["notion_poll_interval_seconds"] > 0:
+                        interval = int(doc["notion_poll_interval_seconds"])
+                    else:
+                        interval = notion_poll_interval_seconds
+                else:
+                    interval = notion_poll_interval_seconds
+            except Exception:
+                interval = notion_poll_interval_seconds
+            await asyncio.sleep(interval)
 
     try:
         if notion_db_url:
@@ -876,3 +892,44 @@ async def user_projects_count(
 
     count = await db.reborrn_projects.count_documents(query_filter)
     return {"count": int(count)}
+
+
+# ---------------------
+# Admin settings schema
+# ---------------------
+class AdminSettings(BaseModel):
+    notion_poll_interval_seconds: int | None = None
+
+
+@app.get('/admin/settings')
+async def get_admin_settings(db: AsyncIOMotorDatabase = Depends(get_db), user=Depends(require_admin)):
+    doc = await db.admin_settings.find_one({"_id": "global"}, {"_id": 0})
+    if not doc:
+        # Provide defaults (None means fall back to env defaults server-side)
+        return {"notion_poll_interval_seconds": None}
+    return {
+        "notion_poll_interval_seconds": doc.get("notion_poll_interval_seconds"),
+    }
+
+
+@app.post('/admin/settings')
+async def update_admin_settings(body: AdminSettings, db: AsyncIOMotorDatabase = Depends(get_db), user=Depends(require_admin)):
+    update_doc: dict = {}
+    if body.notion_poll_interval_seconds is not None:
+        try:
+            v = int(body.notion_poll_interval_seconds)
+            # Guardrail: minimum 60 seconds
+            update_doc["notion_poll_interval_seconds"] = max(60, v)
+        except Exception:
+            pass
+    # Upsert singleton document
+    await db.admin_settings.update_one(
+        {"_id": "global"},
+        {"$set": update_doc},
+        upsert=True,
+    )
+    # Return merged current settings
+    doc = await db.admin_settings.find_one({"_id": "global"}, {"_id": 0})
+    return {
+        "notion_poll_interval_seconds": (doc or {}).get("notion_poll_interval_seconds"),
+    }
